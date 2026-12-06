@@ -363,18 +363,44 @@ int main() {
     }
   }
 
-  section("A payload matcher is refused where nothing enforces it");
+  section("A payload matcher picks one record out of a multiplexed command");
   {
-    /* Only the monitor acts on match.payload, and only for a hidden marker. On
-       an entity that decodes, the profile would promise a narrower match than
-       the decoder performs. */
-    auto bad = parse_profile(R"J({"schema":1,"profile":{"id":"x"},"entities":[
-      {"id":"t","match":{"dest":1,"cmd":2,"payload":"05"},"extract":{"op":"u8"}}]})J");
-    CHECK(!bad.ok, "a decoding entity may not narrow by payload");
+    /* One command, records told apart by their first two bytes -- the shape of
+       a coffee machine's info screen. Each entity sees only its own record. */
+    auto r = parse_profile(R"J({"schema":1,"profile":{"id":"x"},"entities":[
+      {"id":"a","kind":"sensor","match":{"dest":"0x21","cmd":"0x2000","payload":"0A07","min_len":6},
+       "extract":{"op":"u32be","at":2}},
+      {"id":"b","kind":"sensor","match":{"dest":"0x21","cmd":"0x2000","payload":"0a 09","min_len":6},
+       "extract":{"op":"u32be","at":2}}]})J");
+    CHECK(r.ok, "a decoding entity may narrow by payload");
+    dump(r);
 
-    auto good = parse_profile(R"J({"schema":1,"profile":{"id":"x"},"entities":[
+    Engine e;
+    e.load(r.profile);
+    const uint8_t rec7[] = {0x0A, 0x07, 0x00, 0x00, 0x24, 0x36};
+    const uint8_t rec9[] = {0x0A, 0x09, 0x00, 0x00, 0x00, 0x55};
+    const uint8_t other[] = {0x00, 0x00, 0x03, 0x3C, 0x03, 0x00};
+    e.on_frame(0x21, 0x2000, rec7, 1000);
+    e.on_frame(0x21, 0x2000, rec9, 2000);
+    e.on_frame(0x21, 0x2000, other, 3000);
+    CHECK(as_number(e.states()[0].value) == 9270, "record 07 -> a, got %g",
+          as_number(e.states()[0].value));
+    CHECK(as_number(e.states()[1].value) == 85, "record 09 -> b, got %g",
+          as_number(e.states()[1].value));
+    CHECK(e.states()[0].last_seen_us == 1000, "another record does not refresh a");
+    CHECK(e.skipped_short() == 0, "a non-matching record is not counted as short");
+
+    const uint8_t prefix_only[] = {0x0A};
+    e.on_frame(0x21, 0x2000, prefix_only, 4000);
+    CHECK(e.skipped_short() == 0, "a frame shorter than the prefix does not match");
+
+    auto odd = parse_profile(R"J({"schema":1,"profile":{"id":"x"},"entities":[
+      {"id":"t","match":{"dest":1,"cmd":2,"payload":"0A7"},"extract":{"op":"u8"}}]})J");
+    CHECK(!odd.ok, "a payload of half a byte is refused, not read as match-any");
+
+    auto hidden = parse_profile(R"J({"schema":1,"profile":{"id":"x"},"entities":[
       {"id":"h","kind":"hidden","match":{"dest":1,"cmd":2,"payload":"05"}}]})J");
-    CHECK(good.ok, "a hidden marker still may");
+    CHECK(hidden.ok, "a hidden marker still may");
   }
 
   section("A countdown is refused without a gate");

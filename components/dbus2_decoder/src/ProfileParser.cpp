@@ -377,14 +377,21 @@ ParseResult parse_profile(const char *json) {
     e.min_len = static_cast<uint8_t>(int_or(m, "min_len", 0));
     e.match_payload = parse_hex(str_or(m, "payload"));
 
-    /* Only a hidden marker may narrow its match by payload, because only the
-       monitor acts on it -- the decoder matches on the address alone. Accepting
-       it on an entity that decodes would be the worst kind of quiet: the
-       profile would say "only these frames" and the values would come from all
-       of them. */
-    if (!e.match_payload.empty() && e.kind != Kind::Hidden) {
-      ec.fail("match.payload is only supported on a hidden marker");
-      continue;
+    /* match.payload narrows an entity to frames whose data starts with these
+       bytes: the monitor uses it to fold a hidden marker, the decoder to pick
+       one record out of a multiplexed command. A string that is not whole hex
+       pairs would parse as "match any" -- quietly wider than the author wrote --
+       so it is refused instead. */
+    {
+      const std::string ph = str_or(m, "payload");
+      size_t digits = 0;
+      for (char c : ph)
+        if (std::isxdigit(static_cast<unsigned char>(c)))
+          digits++;
+      if (digits % 2 != 0) {
+        ec.fail("match.payload must be whole hex byte pairs, such as \"0A07\"");
+        continue;
+      }
     }
 
     /* A hidden marker decodes nothing: it exists to claim this pair and tell

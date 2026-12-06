@@ -83,14 +83,13 @@ struct Entity {
   uint16_t cmd = 0;
   uint8_t min_len = 0;
 
-  /* Optional payload matcher, and only for Kind::Hidden: leading data bytes
-     (after the command) that must equal these for the marker to apply. Empty
-     means the whole command is marked regardless of payload.
+  /* Optional payload matcher: leading data bytes (after the command) that must
+     equal these for the entity to apply. Empty means any payload.
 
-     Consulted by the monitor, never by the decoder, which matches on dest and
-     cmd alone. That is why the parser refuses it on any other kind: a matcher
-     nothing enforces would let a profile promise a narrower match than it
-     gets. */
+     The decoder enforces it, so one command that carries several records (the
+     first byte or two naming which) can feed a different entity per record.
+     The monitor uses it on a hidden marker to fold away frames by their data
+     bytes, not merely their address. */
   std::vector<uint8_t> match_payload;
 
   std::vector<Guard> guards;

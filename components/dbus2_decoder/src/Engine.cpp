@@ -7,6 +7,8 @@
 
 #include "dbus2/decoder/Engine.h"
 
+#include <algorithm>
+
 namespace dbus2::decoder {
 
 const char *to_string(Kind k) {
@@ -100,6 +102,14 @@ void Engine::on_frame(uint8_t dest, uint16_t cmd, std::span<const uint8_t> paylo
     /* A hidden marker exists only to claim this pair so the monitor can label
        it; it decodes nothing and is a display concern for the UI. */
     if (e.kind == Kind::Hidden)
+      continue;
+
+    /* Some appliances multiplex one command: a leading byte or two says which
+       record the rest of the frame is. A frame for another record is not this
+       entity's, so it neither counts as skipped nor refreshes the entity. */
+    if (!e.match_payload.empty() &&
+        (payload.size() < e.match_payload.size() ||
+         !std::equal(e.match_payload.begin(), e.match_payload.end(), payload.begin())))
       continue;
 
     if (payload.size() < e.min_len) {
