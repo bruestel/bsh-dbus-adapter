@@ -403,6 +403,59 @@ int main() {
     CHECK(hidden.ok, "a hidden marker still may");
   }
 
+  section("A wrapping counter is totalled over one run");
+  {
+    /* A coffee machine's flow meter: a byte that wraps at 256 and only means
+       something as "how far it moved while brewing". */
+    auto r = parse_profile(R"J({"schema":1,"profile":{"id":"x"},"entities":[
+      {"id":"state","kind":"text_sensor","match":{"dest":"0x21","cmd":"0x2000","min_len":1},
+       "extract":{"op":"u8","at":0},
+       "transforms":[{"op":"map","values":{"0":"Idle","1":"Brewing"}}]},
+      {"id":"ml","kind":"sensor","match":{"dest":"0x11","cmd":"0x1000","min_len":1},
+       "extract":{"op":"u8","at":0},
+       "transforms":[{"op":"multiply","value":0.5}],
+       "behavior":{"accumulate":{"modulo":256,"while":{"entity":"state","is":"Brewing"}}}}]})J");
+    CHECK(r.ok, "parses");
+    dump(r);
+
+    Engine e;
+    int published = 0;
+    e.set_sink([&](const Entity &en, const Value &, bool) { if (en.id == "ml") published++; });
+    e.load(r.profile);
+    auto state = [&](uint8_t s, int64_t t) { const uint8_t p[] = {s}; e.on_frame(0x21, 0x2000, p, t); };
+    auto count = [&](uint8_t c, int64_t t) { const uint8_t p[] = {c}; e.on_frame(0x11, 0x1000, p, t); };
+    auto ml = [&] { return as_number(e.states()[1].value); };
+
+    count(250, 1);
+    CHECK(published == 0, "nothing is published before a first run");
+
+    state(1, 2);
+    count(250, 3);  // the run starts here: total 0
+    count(255, 4);  // +5
+    count(4, 5);    // wraps: +5, not -251
+    CHECK(ml() == 5, "10 counts across a wrap, scaled by 0.5, got %g", ml());
+
+    state(0, 6);
+    count(40, 7);   // gate closed: the counter moves, the total does not
+    CHECK(ml() == 5, "the total holds once the run ends, got %g", ml());
+
+    state(1, 8);
+    count(40, 9);   // a new run resets
+    CHECK(ml() == 0, "a new run starts from zero, got %g", ml());
+    count(46, 10);
+    CHECK(ml() == 3, "and counts from there, got %g", ml());
+
+    auto ungated = parse_profile(R"J({"schema":1,"profile":{"id":"x"},"entities":[
+      {"id":"c","match":{"dest":1,"cmd":2},"extract":{"op":"u8"},
+       "behavior":{"accumulate":{"modulo":256}}}]})J");
+    CHECK(!ungated.ok, "an accumulate without a gate is refused");
+
+    auto nomod = parse_profile(R"J({"schema":1,"profile":{"id":"x"},"entities":[
+      {"id":"c","match":{"dest":1,"cmd":2},"extract":{"op":"u8"},
+       "behavior":{"accumulate":{"while":{"entity":"c","is":"x"}}}}]})J");
+    CHECK(!nomod.ok, "an accumulate without a modulo is refused");
+  }
+
   section("A countdown is refused without a gate");
   {
     auto r = parse_profile(R"J({"schema":1,"profile":{"id":"x"},"entities":[

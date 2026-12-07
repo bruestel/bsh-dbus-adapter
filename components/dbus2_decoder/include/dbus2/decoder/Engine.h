@@ -36,6 +36,14 @@ struct EntityState {
   /* True while the value is the engine carrying a countdown forward rather than
      something the appliance said. Cleared by the next real frame. */
   bool estimated = false;
+
+  /* Behavior::accumulate: the running total, the raw counter it last saw, and
+     whether a run is in progress. Nothing is published until a first run has
+     started -- before that there is no total to speak of. */
+  double acc_total = 0;
+  double acc_last_raw = 0;
+  bool acc_running = false;
+  bool acc_started = false;
 };
 
 class Engine {
@@ -76,6 +84,7 @@ class Engine {
      each countdown, or -1 for none. A gate naming an entity that does not exist
      leaves the countdown switched off, which is the safe way to be wrong. */
   std::vector<int> gate_;
+  std::vector<int> acc_gate_;  // the same, for Behavior::accumulate
   int64_t last_frame_us_ = 0;
   uint32_t skipped_short_ = 0;
 };
