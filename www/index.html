@@ -3845,11 +3845,7 @@ async function loadMine(){
       const src = await fetch(`/api/v1/profile/source?id=${encodeURIComponent(p.id)}`)
         .then(r => r.ok ? r.json() : null).catch(() => null);
       if(!src){ say('ed-listmsg', 'Could not read the profile.', 'err'); return; }
-      const blob = new Blob([toEsphomeYaml(src, p.slug)], {type: 'text/yaml'});
-      const a = document.createElement('a');
-      a.href = URL.createObjectURL(blob);
-      a.download = `bsh-dbus-${p.slug}.yaml`;
-      a.click(); URL.revokeObjectURL(a.href);
+      downloadYaml(src, p.slug);
       say('ed-listmsg', 'Exported as an ESPHome configuration.', 'ok');
     };
     row.querySelector('.b-use').onclick = async () => {
@@ -4695,6 +4691,16 @@ function filtersFor(e, warn){
   return out;
 }
 
+/* Saves a profile as an ESPHome configuration, named the way upstream names
+   its files. Used by the user's own profiles and by the built-in ones. */
+function downloadYaml(src, slug){
+  const blob = new Blob([toEsphomeYaml(src, slug)], {type: 'text/yaml'});
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(blob);
+  a.download = `bsh-dbus-${slug}.yaml`;
+  a.click(); URL.revokeObjectURL(a.href);
+}
+
 function toEsphomeYaml(src, slug){
   const meta = src.profile || {};
   /* The product name usually already carries the maker -- "Siemens iQ890" -- so
@@ -4988,6 +4994,10 @@ function renderProfileGroup(box, members, activeId){
         return;
       }
       body.innerHTML = renderProfileBody(src, p);
+      /* The same export the user's own profiles offer. A built-in profile used
+         to need copying into a profile of one's own first, only to be
+         downloaded and deleted again. Its id is already a filename. */
+      body.querySelector('.yamlbtn').onclick = () => downloadYaml(src, p.id);
       body.querySelector('.usebtn').onclick = async () => {
         const slug = await askSlug(`Copy ${p.model}`, p.model);
         if(!slug) return;
@@ -5045,7 +5055,10 @@ function renderProfileBody(src, meta){
     h += `<p class="refnote" style="margin:0 0 .5rem">Reverse engineered by ${esc(credits.join(', '))}.</p>`;
 
   h += `<button class="btn ghost usebtn" style="padding:.3rem .7rem;font-size:.78rem">`
-     + `Use as a starting point</button>`;
+     + `Use as a starting point</button> `
+     + `<button class="btn ghost yamlbtn" style="padding:.3rem .7rem;font-size:.78rem" `
+     + `title="An ESPHome configuration in the shape the upstream project uses">`
+     + `Download ESPHome YAML</button>`;
   return h;
 }
 
