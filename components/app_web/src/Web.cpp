@@ -991,39 +991,76 @@ esp_err_t get_frames(httpd_req_t *req) {
   const std::string s = query_param(req, "since");
   const long long since = s.empty() ? -1 : std::strtoll(s.c_str(), nullptr, 10);
 
-  std::vector<std::string> out;
+  /* The bounds first, briefly under the lock. The reply then lists exactly
+     what these say: anything appended while it is being sent waits for the
+     next poll, which "latest" tells the caller to ask from. */
   bool have = false, gap = false;
   uint32_t oldest = 0, newest = 0;
   if (g_ring_mux) {
     xSemaphoreTake(g_ring_mux, portMAX_DELAY);
-    size_t idx = (g_ring_head + kRingCap - g_ring_count) % kRingCap;
-    for (size_t i = 0; i < g_ring_count; i++) {
-      const RingItem &it = g_ring[idx];
-      if (i == 0)
-        oldest = it.seq;
-      newest = it.seq;
+    if (g_ring && g_ring_count > 0) {
       have = true;
-      if (static_cast<long long>(it.seq) > since)
-        out.emplace_back(it.text);
-      idx = (idx + 1) % kRingCap;
+      oldest = g_ring[(g_ring_head + kRingCap - g_ring_count) % kRingCap].seq;
+      newest = g_ring[(g_ring_head + kRingCap - 1) % kRingCap].seq;
+      gap = since >= 0 && static_cast<long long>(oldest) > since + 1;
     }
-    if (g_ring_count > 0 && since >= 0 && static_cast<long long>(oldest) > since + 1)
-      gap = true;
     xSemaphoreGive(g_ring_mux);
   }
 
+  /* Sent in pieces of a few frames through one small fixed buffer. This used
+     to copy the whole ring into strings and then into one reply, up to some
+     75 KiB in a heap that also holds the ring itself; with exceptions off, an
+     allocation that did not fit was an abort() and a restart -- caused by
+     nothing more than opening the monitor, or a script asking without
+     "since". The lock is held only for each copy, never across the network,
+     so the bus task appending a frame does not wait on a slow client. */
+  constexpr size_t kBatch = 16;
+  char *buf = static_cast<char *>(malloc(kBatch * (kMsgText + 1)));
+  if (!buf) {
+    httpd_resp_set_status(req, "503 Service Unavailable");
+    httpd_resp_set_type(req, "application/json");
+    httpd_resp_sendstr(req, "{\"error\":\"out of memory\"}");
+    return ESP_OK;
+  }
+
+  httpd_resp_set_type(req, "application/json");
   char head[96];
   std::snprintf(head, sizeof(head), "{\"latest\":%lld,\"oldest\":%lld,\"gap\":%s,\"items\":[",
                 have ? static_cast<long long>(newest) : -1, have ? static_cast<long long>(oldest) : -1,
                 gap ? "true" : "false");
-  std::string body = head;
-  for (size_t i = 0; i < out.size(); i++) {
-    if (i)
-      body += ',';
-    body += out[i];
+  esp_err_t err = httpd_resp_send_chunk(req, head, HTTPD_RESP_USE_STRLEN);
+
+  long long after = since;  // the last sequence number already sent
+  bool first = true;
+  while (err == ESP_OK && have) {
+    size_t len = 0, n = 0;
+    xSemaphoreTake(g_ring_mux, portMAX_DELAY);
+    size_t idx = (g_ring_head + kRingCap - g_ring_count) % kRingCap;
+    for (size_t i = 0; i < g_ring_count && n < kBatch; i++, idx = (idx + 1) % kRingCap) {
+      const RingItem &it = g_ring[idx];
+      if (static_cast<long long>(it.seq) <= after || it.seq > newest)
+        continue;
+      if (!first)
+        buf[len++] = ',';
+      first = false;
+      const size_t tl = strnlen(it.text, kMsgText);
+      std::memcpy(buf + len, it.text, tl);
+      len += tl;
+      after = it.seq;
+      n++;
+    }
+    xSemaphoreGive(g_ring_mux);
+    if (n == 0)
+      break;
+    err = httpd_resp_send_chunk(req, buf, len);
   }
-  body += "]}";
-  return send_raw_json(req, body);
+  free(buf);
+
+  if (err == ESP_OK)
+    err = httpd_resp_send_chunk(req, "]}", 2);
+  if (err == ESP_OK)
+    httpd_resp_send_chunk(req, nullptr, 0);
+  return ESP_OK;
 }
 
 esp_err_t post_appliance(httpd_req_t *req) {
