@@ -1,0 +1,645 @@
+{
+  "schema": 1,
+  "profile": {
+    "id": "te713201rw-24",
+    "model": "TE713201RW/24",
+    "appliance": "coffee_machine",
+    "product": "Siemens EQ.7 Plus",
+    "manufacturer": "Siemens"
+  },
+  "bus": {
+    "baud": 9600
+  },
+  "entities": [
+    {
+      "id": "state",
+      "name": "State",
+      "kind": "text_sensor",
+      "match": {
+        "dest": "0x21",
+        "cmd": "0x2000",
+        "min_len": 1
+      },
+      "extract": {
+        "op": "u8",
+        "at": 0
+      },
+      "transforms": [
+        {
+          "op": "map",
+          "values": {
+            "0": "Drink selection",
+            "1": "Brewing",
+            "2": "Initializing",
+            "3": "Shutting down",
+            "4": "Switched off",
+            "23": "Cleaning and service",
+            "26": "User profiles",
+            "10": "Info",
+            "28": "Milk system rinse"
+          },
+          "default": "Unknown (%d)"
+        }
+      ]
+    },
+    {
+      "id": "menu",
+      "name": "Menu",
+      "kind": "text_sensor",
+      "match": {
+        "dest": "0x21",
+        "cmd": "0x2000",
+        "min_len": 2
+      },
+      "extract": {
+        "op": "u16be",
+        "at": 0
+      },
+      "transforms": [
+        {
+          "op": "map",
+          "values": {
+            "0": "Drink",
+            "1": "Bean amount",
+            "2": "Cup size",
+            "3": "Additional water",
+            "10": "Info",
+            "23": "Cleaning and service",
+            "5888": "Short rinse milk system",
+            "5889": "Calc'n'clean",
+            "5890": "Descale",
+            "5891": "Clean",
+            "6657": "User 1",
+            "6658": "User 2",
+            "6659": "User 3",
+            "6660": "User 4",
+            "6661": "User 5",
+            "6662": "User 6"
+          },
+          "default": "Unknown (0x%04X)"
+        }
+      ],
+      "guards": [
+        {
+          "when": {
+            "op": "u8",
+            "at": 0
+          },
+          "eq": 10,
+          "emit": "Info"
+        },
+        {
+          "when": {
+            "op": "u8",
+            "at": 0
+          },
+          "eq": 1,
+          "emit": "Brewing"
+        },
+        {
+          "when": {
+            "op": "u8",
+            "at": 0
+          },
+          "eq": 28,
+          "emit": "Milk system rinse"
+        }
+      ]
+    },
+    {
+      "id": "brew_progress",
+      "name": "Brew progress",
+      "kind": "sensor",
+      "match": {
+        "dest": "0x21",
+        "cmd": "0x2000",
+        "payload": "01",
+        "min_len": 2
+      },
+      "extract": {
+        "op": "u8",
+        "at": 1
+      },
+      "guards": [
+        {
+          "when": {
+            "op": "u8",
+            "at": 1
+          },
+          "eq": 255,
+          "emit": 100
+        }
+      ],
+      "ha": {
+        "unit_of_measurement": "%",
+        "state_class": "measurement",
+        "icon": "mdi:progress-clock"
+      }
+    },
+    {
+      "id": "brew_volume",
+      "name": "Coffee this brew",
+      "kind": "sensor",
+      "match": {
+        "dest": "0x11",
+        "cmd": "0x1000",
+        "min_len": 3
+      },
+      "extract": {
+        "op": "u8",
+        "at": 2
+      },
+      "transforms": [
+        {
+          "op": "calibrate_linear",
+          "datapoints": [
+            [
+              0,
+              0
+            ],
+            [
+              258,
+              68
+            ],
+            [
+              508,
+              183
+            ]
+          ]
+        }
+      ],
+      "behavior": {
+        "accumulate": {
+          "modulo": 256,
+          "while": {
+            "entity": "state",
+            "is": "Brewing"
+          }
+        },
+        "throttle_ms": 1000
+      },
+      "ha": {
+        "unit_of_measurement": "mL",
+        "device_class": "volume",
+        "state_class": "measurement",
+        "icon": "mdi:coffee",
+        "accuracy_decimals": 0
+      }
+    },
+    {
+      "id": "rinse_step",
+      "name": "Milk rinse step",
+      "kind": "text_sensor",
+      "match": {
+        "dest": "0x21",
+        "cmd": "0x2000",
+        "payload": "1C",
+        "min_len": 3
+      },
+      "extract": {
+        "op": "u8",
+        "at": 2
+      },
+      "guards": [
+        {
+          "when": {
+            "op": "u8",
+            "at": 1
+          },
+          "eq": 255,
+          "emit": "Done"
+        }
+      ],
+      "transforms": [
+        {
+          "op": "map",
+          "values": {
+            "1": "Waiting for start",
+            "0": "Rinsing"
+          },
+          "default": "Unknown (%d)"
+        }
+      ],
+      "ha": {
+        "icon": "mdi:cup-water"
+      }
+    },
+    {
+      "id": "drink_type",
+      "name": "Drink type",
+      "kind": "text_sensor",
+      "match": {
+        "dest": "0x21",
+        "cmd": "0x2000",
+        "min_len": 3,
+        "payload": "00"
+      },
+      "extract": {
+        "op": "u8",
+        "at": 2
+      },
+      "transforms": [
+        {
+          "op": "map",
+          "values": {
+            "0": "2x Espresso",
+            "1": "2x Coffee",
+            "2": "Espresso",
+            "3": "Coffee",
+            "5": "Macchiato",
+            "6": "Cappuccino",
+            "8": "Milk froth",
+            "9": "Warm milk",
+            "10": "Hot water"
+          },
+          "default": "Unknown (%d)"
+        }
+      ]
+    },
+    {
+      "id": "coffee_amount",
+      "name": "Coffee amount",
+      "kind": "text_sensor",
+      "match": {
+        "dest": "0x21",
+        "cmd": "0x2000",
+        "min_len": 4,
+        "payload": "00"
+      },
+      "extract": {
+        "op": "u8",
+        "at": 3
+      },
+      "transforms": [
+        {
+          "op": "map",
+          "values": {
+            "56": "1 bean",
+            "57": "2 beans",
+            "58": "3 beans",
+            "59": "4 beans",
+            "60": "5 beans",
+            "61": "2 x 1 bean",
+            "62": "2 x 3 beans",
+            "63": "2 x 5 beans",
+            "255": "Ground coffee"
+          },
+          "default": "Unknown (%d)"
+        }
+      ]
+    },
+    {
+      "id": "cup_size",
+      "name": "Cup size",
+      "kind": "text_sensor",
+      "match": {
+        "dest": "0x21",
+        "cmd": "0x2000",
+        "min_len": 5,
+        "payload": "00"
+      },
+      "extract": {
+        "op": "u8",
+        "at": 4
+      },
+      "transforms": [
+        {
+          "op": "map",
+          "values": {
+            "1": "Small",
+            "2": "Medium",
+            "3": "Large",
+            "9": "Small +",
+            "10": "Medium +",
+            "11": "Large +",
+            "17": "Small -",
+            "18": "Medium -",
+            "19": "Large -"
+          },
+          "default": "Unknown (%d)"
+        }
+      ]
+    },
+    {
+      "id": "water_adjustment",
+      "name": "Water adjustment (ml)",
+      "kind": "sensor",
+      "match": {
+        "dest": "0x21",
+        "cmd": "0x2000",
+        "min_len": 6,
+        "payload": "00"
+      },
+      "extract": {
+        "op": "u8",
+        "at": 5
+      },
+      "ha": {
+        "unit_of_measurement": "mL",
+        "state_class": "measurement"
+      }
+    },
+    {
+      "id": "steamer",
+      "name": "Steam LED",
+      "kind": "binary_sensor",
+      "match": {
+        "dest": "0x21",
+        "cmd": "0x2000",
+        "min_len": 7
+      },
+      "extract": {
+        "op": "bit",
+        "at": 6,
+        "bit": 3
+      },
+      "ha": {
+        "icon": "mdi:kettle-steam"
+      }
+    },
+    {
+      "id": "start_flashing",
+      "name": "Start button flashing",
+      "kind": "binary_sensor",
+      "match": {
+        "dest": "0x21",
+        "cmd": "0x2000",
+        "min_len": 7
+      },
+      "extract": {
+        "op": "bit",
+        "at": 6,
+        "bit": 5
+      },
+      "ha": {
+        "icon": "mdi:gesture-tap-button"
+      }
+    },
+    {
+      "id": "start_led",
+      "name": "Start LED",
+      "kind": "binary_sensor",
+      "match": {
+        "dest": "0x21",
+        "cmd": "0x2000",
+        "min_len": 7
+      },
+      "extract": {
+        "op": "bit",
+        "at": 6,
+        "bit": 1
+      },
+      "ha": {
+        "icon": "mdi:play-circle"
+      }
+    },
+    {
+      "id": "profile_led",
+      "name": "Profile LED",
+      "kind": "binary_sensor",
+      "match": {
+        "dest": "0x21",
+        "cmd": "0x2000",
+        "min_len": 7
+      },
+      "extract": {
+        "op": "bit",
+        "at": 6,
+        "bit": 2
+      },
+      "ha": {
+        "icon": "mdi:account-circle"
+      }
+    },
+    {
+      "id": "service_message",
+      "name": "Service message",
+      "kind": "text_sensor",
+      "match": {
+        "dest": "0x21",
+        "cmd": "0x2000",
+        "min_len": 8,
+        "payload": "00"
+      },
+      "extract": {
+        "op": "u8",
+        "at": 7
+      },
+      "transforms": [
+        {
+          "op": "map",
+          "values": {
+            "1": "Replace brewing unit, close door",
+            "4": "Refill water tank",
+            "7": "Empty drip tray",
+            "8": "Replace drip tray",
+            "9": "Max 2 spoons",
+            "10": "Position swivel arm",
+            "20": "Service - Calc'n'Clean",
+            "14": "Refill bean container",
+            "0": "None"
+          },
+          "default": "Unknown (%d)"
+        }
+      ]
+    },
+    {
+      "id": "descale_after",
+      "name": "Descale after",
+      "kind": "sensor",
+      "match": {
+        "dest": "0x21",
+        "cmd": "0x2000",
+        "payload": "0A01",
+        "min_len": 6
+      },
+      "extract": {
+        "op": "u32be",
+        "at": 2
+      },
+      "ha": {
+        "unit_of_measurement": "cups",
+        "state_class": "measurement",
+        "icon": "mdi:water-alert"
+      }
+    },
+    {
+      "id": "clean_after",
+      "name": "Clean after",
+      "kind": "sensor",
+      "match": {
+        "dest": "0x21",
+        "cmd": "0x2000",
+        "payload": "0A02",
+        "min_len": 6
+      },
+      "extract": {
+        "op": "u32be",
+        "at": 2
+      },
+      "ha": {
+        "unit_of_measurement": "cups",
+        "state_class": "measurement",
+        "icon": "mdi:spray-bottle"
+      }
+    },
+    {
+      "id": "filter",
+      "name": "Water filter",
+      "kind": "text_sensor",
+      "match": {
+        "dest": "0x21",
+        "cmd": "0x2000",
+        "payload": "0A03",
+        "min_len": 6
+      },
+      "extract": {
+        "op": "u32be",
+        "at": 2
+      },
+      "transforms": [
+        {
+          "op": "map",
+          "values": {
+            "4294967295": "No filter"
+          },
+          "default": "%d"
+        }
+      ],
+      "ha": {
+        "icon": "mdi:filter"
+      }
+    },
+    {
+      "id": "coffees_total",
+      "name": "No. of coffees",
+      "kind": "sensor",
+      "match": {
+        "dest": "0x21",
+        "cmd": "0x2000",
+        "payload": "0A07",
+        "min_len": 6
+      },
+      "extract": {
+        "op": "u32be",
+        "at": 2
+      },
+      "ha": {
+        "state_class": "total_increasing",
+        "icon": "mdi:coffee"
+      }
+    },
+    {
+      "id": "milk_mixes_total",
+      "name": "No. of milk mixes",
+      "kind": "sensor",
+      "match": {
+        "dest": "0x21",
+        "cmd": "0x2000",
+        "payload": "0A08",
+        "min_len": 6
+      },
+      "extract": {
+        "op": "u32be",
+        "at": 2
+      },
+      "ha": {
+        "state_class": "total_increasing",
+        "icon": "mdi:cup"
+      }
+    },
+    {
+      "id": "hot_water_total",
+      "name": "Amount of hot water",
+      "kind": "sensor",
+      "match": {
+        "dest": "0x21",
+        "cmd": "0x2000",
+        "payload": "0A09",
+        "min_len": 6
+      },
+      "extract": {
+        "op": "u32be",
+        "at": 2
+      },
+      "ha": {
+        "unit_of_measurement": "L",
+        "device_class": "water",
+        "state_class": "total_increasing"
+      }
+    },
+    {
+      "id": "button",
+      "name": "Button",
+      "kind": "text_sensor",
+      "match": {
+        "dest": "0x11",
+        "cmd": "0x1000",
+        "min_len": 1
+      },
+      "extract": {
+        "op": "u8",
+        "at": 0
+      },
+      "transforms": [
+        {
+          "op": "map",
+          "values": {
+            "0": "None",
+            "1": "Start",
+            "2": "Profile",
+            "4": "Up",
+            "8": "Cleaning",
+            "16": "Down",
+            "32": "Info",
+            "64": "Steam"
+          },
+          "default": "Unknown (%d)"
+        }
+      ],
+      "ha": {
+        "entity_category": "diagnostic",
+        "icon": "mdi:gesture-tap-button"
+      }
+    },
+    {
+      "id": "knob",
+      "name": "Knob counter (raw)",
+      "kind": "sensor",
+      "match": {
+        "dest": "0x11",
+        "cmd": "0x1000",
+        "min_len": 2
+      },
+      "extract": {
+        "op": "u8",
+        "at": 1
+      },
+      "ha": {
+        "entity_category": "diagnostic",
+        "icon": "mdi:knob"
+      }
+    },
+    {
+      "id": "flow_counter",
+      "name": "Flow counter (raw)",
+      "kind": "sensor",
+      "match": {
+        "dest": "0x11",
+        "cmd": "0x1000",
+        "min_len": 3
+      },
+      "extract": {
+        "op": "u8",
+        "at": 2
+      },
+      "behavior": {
+        "throttle_ms": 1000
+      },
+      "ha": {
+        "entity_category": "diagnostic",
+        "icon": "mdi:water-pump"
+      }
+    }
+  ]
+}
