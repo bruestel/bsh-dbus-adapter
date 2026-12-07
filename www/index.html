@@ -4541,19 +4541,120 @@ function entityEditor(e, pay){
    ESPHome's map filter has no way to say "leave the value alone", and that rule
    is exactly what makes the door on this dryer readable -- so the generated file
    says so, in a comment, at the entity it affects. */
-function lambdaFor(e){
-  const x = e.extract || {}, at = x.at | 0, txt = e.kind === 'text_sensor';
+/* The C++ expression for one extraction, or null when a lambda has no honest
+   equivalent. The integer types are spelled out so that a text sensor prints a
+   32-bit counter as the number it is, not as a float. */
+function exprFor(x){
+  const at = x.at | 0, b = i => `x[${at + i}]`;
+  const inv = s => x.invert ? `!(${s})` : s;
   switch(x.op){
-    case 'u8':     return txt ? `return std::to_string(x[${at}]);` : `return x[${at}];`;
-    case 'i8':     return `return (int8_t) x[${at}];`;
-    case 'u16be':  return `return (x[${at}] << 8) | x[${at + 1}];`;
-    case 'i16be':  return `return (int16_t)((x[${at}] << 8) | x[${at + 1}]);`;
-    case 'u16le':  return `return (x[${at + 1}] << 8) | x[${at}];`;
-    case 'mask':   return `return x[${at}] & ${x.mask};`;
-    case 'bit':    return `return (x[${at}] >> ${x.bit}) & 1;`;
-    case 'bits':   return `return (x[${at}] >> ${x.shift || 0}) & ${x.mask};`;
-    default:       return null;
+    case 'u8':    return b(0);
+    case 'i8':    return `(int8_t) ${b(0)}`;
+    case 'u16be': return `(uint16_t)((${b(0)} << 8) | ${b(1)})`;
+    case 'i16be': return `(int16_t)((${b(0)} << 8) | ${b(1)})`;
+    case 'u16le': return `(uint16_t)((${b(1)} << 8) | ${b(0)})`;
+    case 'i16le': return `(int16_t)((${b(1)} << 8) | ${b(0)})`;
+    case 'u24be': return `(uint32_t)((${b(0)} << 16) | (${b(1)} << 8) | ${b(2)})`;
+    case 'u32be': return `(((uint32_t) ${b(0)} << 24) | ((uint32_t) ${b(1)} << 16) | (${b(2)} << 8) | ${b(3)})`;
+    case 'mask':  return `(${b(0)} & ${x.mask})`;
+    case 'bit':   return inv(`((${b(0)} >> ${x.bit | 0}) & 1)`);
+    case 'bits':  return `((${b(0)} >> ${x.shift || 0}) & ${x.mask})`;
+    case 'eq':    return inv(`(${b(0)} == ${x.value | 0})`);
+    case 'const': return `${Number(x.value || 0)}`;
+    default:      return null;
   }
+}
+
+/* How many payload bytes an extraction reads, for the length check in front of
+   a guard: a lambda that indexes past the end reads whatever follows. */
+function widthOf(x){
+  return ({u16be: 2, i16be: 2, u16le: 2, i16le: 2, u24be: 3, u32be: 4, const: 0})[x.op] ?? 1;
+}
+
+/* A value as the C++ literal of the type the platform's lambda returns. */
+function literalFor(kind, v){
+  if(kind === 'text_sensor') return `std::string(${JSON.stringify(String(v))})`;
+  if(kind === 'binary_sensor') return v ? 'true' : 'false';
+  return `${Number(v)}`;
+}
+
+/* The lambda's lines, or null when the extraction has no equivalent.
+
+   A profile can pick one record out of a command that carries several, by the
+   bytes the payload starts with. The platform here calls every lambda for every
+   frame and publishes whatever it returns, so a record that is not this one
+   returns a marker -- NAN, or an empty string -- that a filter then drops. That
+   is the shape the configurations upstream already use for the same problem. */
+function lambdaFor(e, warn){
+  const x = e.extract || {}, kind = e.kind || 'sensor';
+  const expr = exprFor(x);
+  if(expr === null) return null;
+  const L = [];
+
+  const pay = ((e.match || {}).payload || '').replace(/\s+/g, '');
+  if(pay){
+    const bytes = pay.match(/../g).map(h => '0x' + h.toUpperCase());
+    const cond = [`x.size() < ${bytes.length}`, ...bytes.map((h, i) => `x[${i}] != ${h}`)].join(' || ');
+    if(kind === 'sensor') L.push(`if (${cond}) return NAN;`);
+    else if(kind === 'text_sensor') L.push(`if (${cond}) return std::string();`);
+    else warn.push(`only frames starting ${pay} carry this value, which a binary sensor lambda `
+                 + 'cannot select, so it reads every frame of this command');
+  }
+
+  /* A guard answers with a fixed value when a byte says so. The engine skips
+     the transforms for it; ESPHome runs the filters regardless, which changes
+     nothing for a text map but would rescale a number. */
+  for(const g of e.guards || []){
+    const w = exprFor(g.when || {});
+    if(w === null){ warn.push(`a guard on "${(g.when || {}).op}" has no lambda equivalent and was left out`); continue; }
+    L.push(`if (x.size() > ${((g.when || {}).at | 0) + widthOf(g.when || {}) - 1} && ${w} == ${g.eq | 0}) `
+         + `return ${literalFor(kind, g.emit)};`);
+    if(kind === 'sensor' && (e.transforms || []).some(t => t.op !== 'map' && t.op !== 'lookup'))
+      warn.push('the guard\'s value passes through the filters below, which the profile does not do');
+  }
+
+  L.push(kind === 'text_sensor' ? `return std::to_string(${expr});` : `return ${expr};`);
+  return L;
+}
+
+/* The filters that drop the "not this record" marker lambdaFor returns. */
+function dropFilter(e){
+  if(!((e.match || {}).payload)) return [];
+  if(e.kind === 'text_sensor')
+    return ['          - lambda: |-', '              if (x.empty()) return {};', '              return x;'];
+  if((e.kind || 'sensor') === 'sensor')
+    return ['          - lambda: |-', '              if (std::isnan(x)) return {};', '              return x;'];
+  return [];
+}
+
+/* A counter totalled over one run of the appliance, the run being while
+   another entity reads a given text. Filters keep their state in statics, and
+   the gate is read from that entity's published state -- the same two things
+   the engine keeps, in the same order: before the scaling filters, so they
+   scale the total and not the raw count. */
+function accumulateFilter(e, all, warn){
+  const acc = (e.behavior || {}).accumulate;
+  if(!acc) return [];
+  const gate = (acc.while || {}), ge = all.find(o => o.id === gate.entity);
+  if(!ge || ge.kind !== 'text_sensor'){
+    warn.push('this totals a counter over each run, which this export can only write '
+            + 'when the run is told by a text sensor');
+    return [];
+  }
+  const m = Number(acc.modulo);
+  return [
+    '          - lambda: |-',
+    `              // Total of the counter while ${ge.name || ge.id} reads "${gate.is}", wrapping at ${m}.`,
+    '              static bool running = false, started = false;',
+    '              static float total = 0, last = 0;',
+    `              const bool open = id(bsh_${ge.id}).has_state() && id(bsh_${ge.id}).state == ${JSON.stringify(String(gate.is))};`,
+    '              if (open && !running) { running = started = true; total = 0; }',
+    `              else if (open) { float step = fmodf(x - last, ${m}); if (step < 0) step += ${m}; total += step; }`,
+    '              else running = false;',
+    '              last = x;',
+    '              if (!started) return {};',
+    '              return total;',
+  ];
 }
 
 function filtersFor(e, warn){
@@ -4569,7 +4670,9 @@ function filtersFor(e, warn){
       if(t.op === 'lookup' && t.default === 'hold')
         warn.push('this reading holds its previous value when nothing matches, '
                 + 'which a map filter cannot express');
-      else if(t.default && t.default !== 'drop')
+      /* A map passes an unmatched text through unchanged, which is exactly
+         what a default of the bare code says. */
+      else if(t.default && t.default !== 'drop' && t.default !== '%d')
         warn.push(`unmatched values fall back to "${t.default}" here, which a map filter cannot express`);
     }
     /* ESPHome divides by multiplying, and 1/60 printed in full is a wall of
@@ -4578,6 +4681,15 @@ function filtersFor(e, warn){
       out.push(`          - multiply: ${Number((1 / Number(t.value || 1)).toPrecision(6))}`);
     else if(t.op === 'multiply') out.push(`          - multiply: ${t.value}`);
     else if(t.op === 'offset')   out.push(`          - offset: ${t.value}`);
+    /* The profile's interpolation between datapoints is what ESPHome calls the
+       exact method; its default fits one straight line through all of them.
+       The profile's own "exact" -- listed inputs only -- has no counterpart. */
+    else if(t.op === 'calibrate_linear' && t.method !== 'exact' && (e.kind || 'sensor') === 'sensor'){
+      out.push('          - calibrate_linear:');
+      out.push('              method: exact');
+      out.push('              datapoints:');
+      for(const [a, b] of t.datapoints || []) out.push(`                - ${a} -> ${b}`);
+    }
     else warn.push(`the "${t.op}" step has no ESPHome equivalent and was left out`);
   }
   return out;
@@ -4617,7 +4729,11 @@ function toEsphomeYaml(src, slug){
   L.push('');
   L.push('esphome:');
   L.push(`  name: bsh-dbus-${slug}`);
-  L.push(`  friendly_name: BSH ${meta.appliance || 'appliance'} ${meta.model || slug}`);
+  /* ESPHome reserves "/" in a name for its web paths, and several model
+     numbers carry one ("TE713201RW/24"): it warns today and refuses from
+     2027.7, so the slash becomes a dash. */
+  const model = String(meta.model || slug).replace(/\//g, '-');
+  L.push(`  friendly_name: BSH ${meta.appliance || 'appliance'} ${model}`);
   L.push('');
   L.push('external_components:');
   L.push('  - source: github://hn/bsh-home-appliances@master');
@@ -4660,7 +4776,12 @@ function toEsphomeYaml(src, slug){
   L.push('');
   L.push('  # Enable fallback hotspot (captive portal) in case wifi connection fails');
   L.push('  ap:');
-  L.push(`    ssid: "D-Bus-${meta.model || slug} Fallback Hotspot"`);
+  /* An access point name is at most 32 bytes, and ESPHome refuses the file
+     otherwise. The upstream wording when it fits, shorter when it does not. */
+  let apName = `D-Bus-${model} Fallback Hotspot`;
+  if(new TextEncoder().encode(apName).length > 32) apName = `D-Bus-${model} Fallback`;
+  while(new TextEncoder().encode(apName).length > 32) apName = apName.slice(0, -1);
+  L.push(`    ssid: "${apName}"`);
   L.push('    password: !secret wifi_ap_password');
   L.push('');
   L.push('captive_portal:');
@@ -4734,7 +4855,7 @@ function toEsphomeYaml(src, slug){
     for(const [, group] of byAddress){
       const entries = [];
       for(const e of group){
-        const lam = lambdaFor(e);
+        const lam = lambdaFor(e, []);
         if(!lam){
           unconverted.push(`# ${e.id}: the "${(e.extract || {}).op}" extraction has no `
                          + 'lambda equivalent here');
@@ -4747,7 +4868,7 @@ function toEsphomeYaml(src, slug){
       body.push(`    dest: ${group[0].match.dest}`);
       body.push(`    command: ${group[0].match.cmd}`);
       body.push(`    ${section[kind]}:`);
-      for(const [e, lam] of entries) body.push(...entryLines(e, lam));
+      for(const [e] of entries) body.push(...entryLines(e, src.entities || []));
     }
     if(body.length){ L.push(''); L.push(`${key}:`); L.push(...body); }
   }
@@ -4761,23 +4882,27 @@ function toEsphomeYaml(src, slug){
 }
 
 /* The lines describing one value, indented for a platform block. */
-function entryLines(e, lam){
+function entryLines(e, all){
   const L = [];
   const warn = [];
-  const f = filtersFor(e, warn);
-  {
-    L.push(`      - id: bsh_${e.id}`);
-    L.push(`        name: ${e.name || e.id}`);
-    if(e.ha && e.ha.icon) L.push(`        icon: ${e.ha.icon}`);
-    if(e.ha && e.ha.unit_of_measurement) L.push(`        unit_of_measurement: "${e.ha.unit_of_measurement}"`);
-    if(e.ha && e.ha.device_class) L.push(`        device_class: ${e.ha.device_class}`);
-    if(e.ha && e.ha.state_class) L.push(`        state_class: ${e.ha.state_class}`);
-    if(e.ha && e.ha.entity_category) L.push(`        entity_category: ${e.ha.entity_category}`);
-    if(e.ha && e.ha.accuracy_decimals >= 0) L.push(`        accuracy_decimals: ${e.ha.accuracy_decimals}`);
-    for(const w of warn) L.push(`        # NOTE: ${w}`);
-    L.push(`        lambda: ${lam}`);
-    if(f.length){ L.push('        filters:'); L.push(...f); }
-  }
+  const lam = lambdaFor(e, warn);
+  /* The order the engine works in: drop the other records, total the counter,
+     scale, and only then limit how often the result goes out. */
+  const f = [...dropFilter(e), ...accumulateFilter(e, all, warn), ...filtersFor(e, warn)];
+  const throttle = (e.behavior || {}).throttle_ms;
+  if(throttle) f.push(`          - throttle: ${throttle}ms`);
+  L.push(`      - id: bsh_${e.id}`);
+  L.push(`        name: ${e.name || e.id}`);
+  if(e.ha && e.ha.icon) L.push(`        icon: ${e.ha.icon}`);
+  if(e.ha && e.ha.unit_of_measurement) L.push(`        unit_of_measurement: "${e.ha.unit_of_measurement}"`);
+  if(e.ha && e.ha.device_class) L.push(`        device_class: ${e.ha.device_class}`);
+  if(e.ha && e.ha.state_class) L.push(`        state_class: ${e.ha.state_class}`);
+  if(e.ha && e.ha.entity_category) L.push(`        entity_category: ${e.ha.entity_category}`);
+  if(e.ha && e.ha.accuracy_decimals >= 0) L.push(`        accuracy_decimals: ${e.ha.accuracy_decimals}`);
+  for(const w of warn) L.push(`        # NOTE: ${w}`);
+  if(lam.length === 1) L.push(`        lambda: ${lam[0]}`);
+  else { L.push('        lambda: |-'); for(const l of lam) L.push(`          ${l}`); }
+  if(f.length){ L.push('        filters:'); L.push(...f); }
   return L;
 }
 
