@@ -64,6 +64,23 @@ struct Behavior {
   double countdown_min = 0;
   std::string countdown_gate_id;    // entity whose value permits counting
   std::string countdown_gate_value; // ... when it reads exactly this
+
+  /* Totalling a wrapping counter over one run of the appliance.
+
+     Some appliances expose a free-running counter -- a flow meter's pulses, a
+     motor's revolutions -- that wraps at a byte or two and means nothing on
+     its own. What is worth knowing is how far it moved during one brew or one
+     programme. With this set, the engine resets a total when the gate opens,
+     adds each step the counter takes (modulo accumulate_modulo, so a wrap is
+     one step forward, not a leap back) while it stays open, and keeps the
+     total once it closes. The transforms then see the total, not the raw
+     counter, so a multiply turns pulses into a volume.
+
+     Gated for the same reason as the countdown: "one run" has to be said by
+     something, and without a gate the total would only ever grow. */
+  double accumulate_modulo = 0;       // 0 = no accumulation
+  std::string accumulate_gate_id;     // entity whose value marks a run
+  std::string accumulate_gate_value;  // ... while it reads exactly this
 };
 
 /* Optional short-circuit before the main extraction, for the conditional

@@ -455,6 +455,31 @@ ParseResult parse_profile(const char *json) {
         e.behavior.countdown_gate_id = gate_id;
         e.behavior.countdown_gate_value = gate_val;
       }
+
+      /* Totalling a wrapping counter over one run. Refused without a gate, as
+         the countdown is: nothing else says where one run ends and the next
+         begins, so the total would only ever grow. */
+      const cJSON *acc = cJSON_GetObjectItem(b, "accumulate");
+      if (cJSON_IsObject(acc)) {
+        const cJSON *gate = cJSON_GetObjectItem(acc, "while");
+        std::string gate_id, gate_val;
+        if (cJSON_IsObject(gate)) {
+          gate_id = str_or(gate, "entity");
+          gate_val = str_or(gate, "is");
+        }
+        if (gate_id.empty() || gate_val.empty()) {
+          ec.fail("accumulate needs a while: {entity, is} gate saying what one run is");
+          continue;
+        }
+        const cJSON *mod = cJSON_GetObjectItem(acc, "modulo");
+        if (!cJSON_IsNumber(mod) || mod->valuedouble <= 0) {
+          ec.fail("accumulate needs a positive modulo: where the counter wraps, such as 256");
+          continue;
+        }
+        e.behavior.accumulate_modulo = mod->valuedouble;
+        e.behavior.accumulate_gate_id = gate_id;
+        e.behavior.accumulate_gate_value = gate_val;
+      }
     }
 
     const cJSON *ha = cJSON_GetObjectItem(je, "ha");

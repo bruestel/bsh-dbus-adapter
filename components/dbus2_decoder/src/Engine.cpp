@@ -7,6 +7,8 @@
 
 #include "dbus2/decoder/Engine.h"
 
+#include <cmath>
+
 namespace dbus2::decoder {
 
 const char *to_string(Kind k) {
@@ -44,16 +46,19 @@ void Engine::load(Profile p) {
   profile_.reindex();
   states_.assign(profile_.entities.size(), EntityState{});
 
-  gate_.assign(profile_.entities.size(), -1);
-  for (size_t i = 0; i < profile_.entities.size(); i++) {
-    const std::string &want = profile_.entities[i].behavior.countdown_gate_id;
+  auto resolve = [this](const std::string &want) {
     if (want.empty())
-      continue;
+      return -1;
     for (size_t j = 0; j < profile_.entities.size(); j++)
-      if (profile_.entities[j].id == want) {
-        gate_[i] = static_cast<int>(j);
-        break;
-      }
+      if (profile_.entities[j].id == want)
+        return static_cast<int>(j);
+    return -1;
+  };
+  gate_.assign(profile_.entities.size(), -1);
+  acc_gate_.assign(profile_.entities.size(), -1);
+  for (size_t i = 0; i < profile_.entities.size(); i++) {
+    gate_[i] = resolve(profile_.entities[i].behavior.countdown_gate_id);
+    acc_gate_[i] = resolve(profile_.entities[i].behavior.accumulate_gate_id);
   }
 
   last_frame_us_ = 0;
@@ -127,6 +132,31 @@ void Engine::on_frame(uint8_t dest, uint16_t cmd, std::span<const uint8_t> paylo
         continue;
       }
       v = *raw;
+
+      /* Total a wrapping counter over one run -- see Behavior. Before the
+         transforms, so they scale the total rather than the raw counter. */
+      if (e.behavior.accumulate_modulo > 0) {
+        const double m = e.behavior.accumulate_modulo;
+        const double x = as_number(v);
+        const int gi = acc_gate_[idx];
+        const bool open = gi >= 0 && states_[gi].available &&
+                          to_string(states_[gi].value) == e.behavior.accumulate_gate_value;
+        if (open && !st.acc_running) {
+          st.acc_running = st.acc_started = true;
+          st.acc_total = 0;
+        } else if (open) {
+          double step = std::fmod(x - st.acc_last_raw, m);
+          if (step < 0)
+            step += m;
+          st.acc_total += step;
+        } else {
+          st.acc_running = false;
+        }
+        st.acc_last_raw = x;
+        if (!st.acc_started)
+          continue;
+        v = Value{st.acc_total};
+      }
 
       bool dropped = false;
       for (const auto &t : e.transforms) {
