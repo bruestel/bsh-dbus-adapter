@@ -154,6 +154,53 @@ void ring_append(uint32_t seq, const char *text) {
   xSemaphoreGive(g_ring_mux);
 }
 
+/* What the ring holds right now, briefly under the lock: the oldest and newest
+   sequence numbers, and whether it still reaches back to since+1. False when it
+   holds nothing. A reader lists exactly what these bounds say; anything appended
+   meanwhile is for its next request. */
+bool ring_bounds(long long since, uint32_t &oldest, uint32_t &newest, bool &gap) {
+  bool have = false;
+  if (!g_ring_mux)
+    return false;
+  xSemaphoreTake(g_ring_mux, portMAX_DELAY);
+  if (g_ring && g_ring_count > 0) {
+    have = true;
+    oldest = g_ring[(g_ring_head + kRingCap - g_ring_count) % kRingCap].seq;
+    newest = g_ring[(g_ring_head + kRingCap - 1) % kRingCap].seq;
+    gap = since >= 0 && static_cast<long long>(oldest) > since + 1;
+  }
+  xSemaphoreGive(g_ring_mux);
+  return have;
+}
+
+/* Copy up to `max` of the messages after `after` and up to `upto`, oldest
+   first, and return how many. Readers go through the ring a few at a time
+   with this, holding the lock only for the copy and never across the network,
+   so the bus task appending a frame does not wait on a slow client, and
+   nothing the size of the whole ring is ever allocated: that was up to 75 KiB
+   on a heap that also holds the 74 KiB ring, and with exceptions off an
+   allocation that did not fit was an abort() and a restart. */
+size_t ring_copy(long long after, uint32_t upto, RingItem *out, size_t max) {
+  size_t n = 0;
+  if (!g_ring_mux)
+    return 0;
+  xSemaphoreTake(g_ring_mux, portMAX_DELAY);
+  if (g_ring) {
+    size_t idx = (g_ring_head + kRingCap - g_ring_count) % kRingCap;
+    for (size_t i = 0; i < g_ring_count && n < max; i++, idx = (idx + 1) % kRingCap) {
+      const RingItem &it = g_ring[idx];
+      if (static_cast<long long>(it.seq) <= after || it.seq > upto)
+        continue;
+      out[n++] = it;
+    }
+  }
+  xSemaphoreGive(g_ring_mux);
+  return n;
+}
+
+/* How many messages a reader takes from the ring at a time. */
+constexpr size_t kRingBatch = 16;
+
 // ---------------------------------------------------------------- auth ----
 
 /* Protection applies everywhere, including the fallback access point.
@@ -991,32 +1038,17 @@ esp_err_t get_frames(httpd_req_t *req) {
   const std::string s = query_param(req, "since");
   const long long since = s.empty() ? -1 : std::strtoll(s.c_str(), nullptr, 10);
 
-  /* The bounds first, briefly under the lock. The reply then lists exactly
-     what these say: anything appended while it is being sent waits for the
-     next poll, which "latest" tells the caller to ask from. */
-  bool have = false, gap = false;
+  bool gap = false;
   uint32_t oldest = 0, newest = 0;
-  if (g_ring_mux) {
-    xSemaphoreTake(g_ring_mux, portMAX_DELAY);
-    if (g_ring && g_ring_count > 0) {
-      have = true;
-      oldest = g_ring[(g_ring_head + kRingCap - g_ring_count) % kRingCap].seq;
-      newest = g_ring[(g_ring_head + kRingCap - 1) % kRingCap].seq;
-      gap = since >= 0 && static_cast<long long>(oldest) > since + 1;
-    }
-    xSemaphoreGive(g_ring_mux);
-  }
+  const bool have = ring_bounds(since, oldest, newest, gap);
 
-  /* Sent in pieces of a few frames through one small fixed buffer. This used
-     to copy the whole ring into strings and then into one reply, up to some
-     75 KiB in a heap that also holds the ring itself; with exceptions off, an
-     allocation that did not fit was an abort() and a restart -- caused by
-     nothing more than opening the monitor, or a script asking without
-     "since". The lock is held only for each copy, never across the network,
-     so the bus task appending a frame does not wait on a slow client. */
-  constexpr size_t kBatch = 16;
-  char *buf = static_cast<char *>(malloc(kBatch * (kMsgText + 1)));
-  if (!buf) {
+  /* Sent in chunks of a few messages through one small fixed buffer rather
+     than built whole (see ring_copy). */
+  RingItem *items = static_cast<RingItem *>(malloc(kRingBatch * sizeof(RingItem)));
+  char *buf = static_cast<char *>(malloc(kRingBatch * (kMsgText + 1)));
+  if (!items || !buf) {
+    free(items);
+    free(buf);
     httpd_resp_set_status(req, "503 Service Unavailable");
     httpd_resp_set_type(req, "application/json");
     httpd_resp_sendstr(req, "{\"error\":\"out of memory\"}");
@@ -1033,34 +1065,31 @@ esp_err_t get_frames(httpd_req_t *req) {
   long long after = since;  // the last sequence number already sent
   bool first = true;
   while (err == ESP_OK && have) {
-    size_t len = 0, n = 0;
-    xSemaphoreTake(g_ring_mux, portMAX_DELAY);
-    size_t idx = (g_ring_head + kRingCap - g_ring_count) % kRingCap;
-    for (size_t i = 0; i < g_ring_count && n < kBatch; i++, idx = (idx + 1) % kRingCap) {
-      const RingItem &it = g_ring[idx];
-      if (static_cast<long long>(it.seq) <= after || it.seq > newest)
-        continue;
+    const size_t n = ring_copy(after, newest, items, kRingBatch);
+    if (n == 0)
+      break;
+    size_t len = 0;
+    for (size_t i = 0; i < n; i++) {
       if (!first)
         buf[len++] = ',';
       first = false;
-      const size_t tl = strnlen(it.text, kMsgText);
-      std::memcpy(buf + len, it.text, tl);
+      const size_t tl = strnlen(items[i].text, kMsgText);
+      std::memcpy(buf + len, items[i].text, tl);
       len += tl;
-      after = it.seq;
-      n++;
     }
-    xSemaphoreGive(g_ring_mux);
-    if (n == 0)
-      break;
+    after = items[n - 1].seq;
     err = httpd_resp_send_chunk(req, buf, len);
   }
+  free(items);
   free(buf);
 
   if (err == ESP_OK)
     err = httpd_resp_send_chunk(req, "]}", 2);
   if (err == ESP_OK)
-    httpd_resp_send_chunk(req, nullptr, 0);
-  return ESP_OK;
+    err = httpd_resp_send_chunk(req, nullptr, 0);
+  /* A reply cut off half way must not leave the connection looking usable:
+     failing here makes the server close it. */
+  return err == ESP_OK ? ESP_OK : ESP_FAIL;
 }
 
 esp_err_t post_appliance(httpd_req_t *req) {
@@ -1350,13 +1379,13 @@ esp_err_t ws_pre_handshake(httpd_req_t *req) {
 /* Send one text message to a single socket, synchronously. Safe from here: the
    server runs one HTTP task, so while this handler is on it no queued broadcast
    can be writing to the same socket in parallel. */
-void ws_send_text(httpd_req_t *req, const char *text) {
+esp_err_t ws_send_text(httpd_req_t *req, const char *text) {
   httpd_ws_frame_t frame = {};
   frame.final = true;
   frame.type = HTTPD_WS_TYPE_TEXT;
   frame.payload = reinterpret_cast<uint8_t *>(const_cast<char *>(text));
   frame.len = std::strlen(text);
-  httpd_ws_send_frame(req, &frame);
+  return httpd_ws_send_frame(req, &frame);
 }
 
 /* A monitor announces the last sequence number it holds as {"since":N} (N = -1
@@ -1375,29 +1404,29 @@ void replay_since(httpd_req_t *req, const char *msg) {
     p++;
   const long long since = std::strtoll(p, nullptr, 10);
 
-  std::vector<std::string> out;
   bool gap = false;
-  if (g_ring_mux) {
-    xSemaphoreTake(g_ring_mux, portMAX_DELAY);
-    size_t idx = (g_ring_head + kRingCap - g_ring_count) % kRingCap;
-    uint32_t oldest = 0;
-    for (size_t i = 0; i < g_ring_count; i++) {
-      const RingItem &it = g_ring[idx];
-      if (i == 0)
-        oldest = it.seq;
-      if (static_cast<long long>(it.seq) > since)
-        out.emplace_back(it.text);
-      idx = (idx + 1) % kRingCap;
-    }
-    if (g_ring_count > 0 && since >= 0 && static_cast<long long>(oldest) > since + 1)
-      gap = true;
-    xSemaphoreGive(g_ring_mux);
-  }
+  uint32_t oldest = 0, newest = 0;
+  if (!ring_bounds(since, oldest, newest, gap))
+    return;
 
-  if (gap)
-    ws_send_text(req, "{\"t\":\"gap\"}");
-  for (const std::string &s : out)
-    ws_send_text(req, s.c_str());
+  /* A few at a time, like get_frames (see ring_copy). This is what opening
+     the monitor asks for, with -1: the whole ring. */
+  RingItem *items = static_cast<RingItem *>(malloc(kRingBatch * sizeof(RingItem)));
+  if (!items) {
+    ESP_LOGW(TAG, "No room to replay the ring");
+    return;
+  }
+  esp_err_t err = gap ? ws_send_text(req, "{\"t\":\"gap\"}") : ESP_OK;
+  long long after = since;
+  while (err == ESP_OK) {
+    const size_t n = ring_copy(after, newest, items, kRingBatch);
+    if (n == 0)
+      break;
+    for (size_t i = 0; i < n && err == ESP_OK; i++)
+      err = ws_send_text(req, items[i].text);
+    after = items[n - 1].seq;
+  }
+  free(items);
 }
 
 esp_err_t ws_handler(httpd_req_t *req) {
