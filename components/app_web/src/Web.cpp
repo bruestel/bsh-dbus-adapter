@@ -114,6 +114,20 @@ size_t g_ring_head = 0;   // where the next append goes
 size_t g_ring_count = 0;  // valid entries, <= kRingCap
 SemaphoreHandle_t g_ring_mux = nullptr;
 
+/* The socket the ring is being replayed to, or -1; under g_ring_mux. One is
+   enough: replays run on the single HTTP task, one after the other. The live
+   broadcast passes it by, as a live message in the middle of the history
+   would arrive out of order. Nothing is lost by that: every message is in the
+   ring before it is broadcast, and a socket is only let go once the replay
+   has caught up with the ring under the same lock. */
+int g_replaying_fd = -1;
+
+/* Every write to a WebSocket holds this: the replay writes from the HTTP
+   task, the broadcast from ws_pump, and httpd_ws_send_frame_async does not
+   hand the work to the HTTP task but writes straight from its caller. Two
+   tasks writing one socket could interleave partial frames. */
+SemaphoreHandle_t g_ws_send_mux = nullptr;
+
 /* Append one already-serialised message to the ring. Cheap: a copy under the
    mutex, no allocation. */
 /* Called when a monitor appears, from the HTTP task. Failure is not fatal: the
@@ -177,13 +191,18 @@ bool ring_bounds(long long since, uint32_t &oldest, uint32_t &newest, bool &gap)
    first, and return how many. `skipped` says whether the first of them is
    not after+1: the ring moved on past messages not yet copied while the
    reader was away sending the last batch. Sequence numbers in the ring are
-   consecutive, so after+1 is exactly what should come next. Readers go through the ring a few at a time
-   with this, holding the lock only for the copy and never across the network,
+   consecutive, so after+1 is exactly what should come next. With
+   `release_fd`, finding nothing more also ends that socket's replay, in the
+   same breath, so no message can fall between the replay and the broadcast.
+
+   Readers go through the ring a few at a time with this, holding the lock
+   only for the copy and never across the network,
    so the bus task appending a frame does not wait on a slow client, and
    nothing the size of the whole ring is ever allocated: that was up to 75 KiB
    on a heap that also holds the 74 KiB ring, and with exceptions off an
    allocation that did not fit was an abort() and a restart. */
-size_t ring_copy(long long after, uint32_t upto, RingItem *out, size_t max, bool &skipped) {
+size_t ring_copy(long long after, uint32_t upto, RingItem *out, size_t max, bool &skipped,
+                 int release_fd = -1) {
   size_t n = 0;
   skipped = false;
   if (!g_ring_mux)
@@ -198,8 +217,12 @@ size_t ring_copy(long long after, uint32_t upto, RingItem *out, size_t max, bool
       out[n++] = it;
     }
   }
+  /* Caught up: from here on the broadcast carries this socket, and anything
+     appended after this lock is released is broadcast to it. */
+  if (n == 0 && release_fd >= 0 && g_replaying_fd == release_fd)
+    g_replaying_fd = -1;
   xSemaphoreGive(g_ring_mux);
-  skipped = n > 0 && static_cast<long long>(out[0].seq) != after + 1;
+  skipped = n > 0 && after >= 0 && static_cast<long long>(out[0].seq) != after + 1;
   return n;
 }
 
@@ -1401,16 +1424,18 @@ esp_err_t ws_pre_handshake(httpd_req_t *req) {
   return ESP_FAIL;
 }
 
-/* Send one text message to a single socket, synchronously. Safe from here: the
-   server runs one HTTP task, so while this handler is on it no queued broadcast
-   can be writing to the same socket in parallel. */
+/* Send one text message to a single socket, synchronously, under the send
+   lock (see g_ws_send_mux): ws_pump broadcasts from its own task. */
 esp_err_t ws_send_text(httpd_req_t *req, const char *text) {
   httpd_ws_frame_t frame = {};
   frame.final = true;
   frame.type = HTTPD_WS_TYPE_TEXT;
   frame.payload = reinterpret_cast<uint8_t *>(const_cast<char *>(text));
   frame.len = std::strlen(text);
-  return httpd_ws_send_frame(req, &frame);
+  xSemaphoreTake(g_ws_send_mux, portMAX_DELAY);
+  const esp_err_t err = httpd_ws_send_frame(req, &frame);
+  xSemaphoreGive(g_ws_send_mux);
+  return err;
 }
 
 /* A monitor announces the last sequence number it holds as {"since":N} (N = -1
@@ -1429,11 +1454,6 @@ esp_err_t replay_since(httpd_req_t *req, const char *msg) {
     p++;
   const long long since = parse_since(p);
 
-  bool gap = false;
-  uint32_t oldest = 0, newest = 0;
-  if (!ring_bounds(since, oldest, newest, gap))
-    return ESP_OK;
-
   /* A few at a time, like get_frames (see ring_copy). This is what opening
      the monitor asks for, with -1: the whole ring. */
   RingItem *items = static_cast<RingItem *>(malloc(kRingBatch * sizeof(RingItem)));
@@ -1441,15 +1461,42 @@ esp_err_t replay_since(httpd_req_t *req, const char *msg) {
     ESP_LOGW(TAG, "No room to replay the ring");
     return ESP_OK;
   }
+
+  /* Live messages wait in the ring until the replay has caught up (see
+     g_replaying_fd). Marked before the bounds are read, so whatever the
+     broadcast passes by is already in the ring or comes after them. */
+  const int fd = httpd_req_to_sockfd(req);
+  if (g_ring_mux) {
+    xSemaphoreTake(g_ring_mux, portMAX_DELAY);
+    g_replaying_fd = fd;
+    xSemaphoreGive(g_ring_mux);
+  }
+
+  bool gap = false;
+  uint32_t oldest = 0, newest = 0;
+  const bool have = ring_bounds(since, oldest, newest, gap);
   esp_err_t err = gap ? ws_send_text(req, "{\"t\":\"gap\"}") : ESP_OK;
   /* As if everything before oldest had been sent: a gap before it has just
      been reported, so only one that opens up while replaying is news. */
-  long long after = std::max(since, static_cast<long long>(oldest) - 1);
+  long long after = have ? std::max(since, static_cast<long long>(oldest) - 1) : since;
+  /* Up to the end of the ring as it grows, not just as it was: what arrives
+     meanwhile was not broadcast to this socket. A bus faster than the client
+     could keep that going for ever, though, with the HTTP task on it; so after
+     a ring's worth more the client is told it lost some and goes live. */
+  size_t budget = 2 * kRingCap;
+  bool released = false;
   while (err == ESP_OK) {
     bool skipped = false;
-    const size_t n = ring_copy(after, newest, items, kRingBatch, skipped);
-    if (n == 0)
+    const size_t n = ring_copy(after, UINT32_MAX, items, kRingBatch, skipped, fd);
+    if (n == 0) {
+      released = true;
       break;
+    }
+    if (n > budget) {
+      err = ws_send_text(req, "{\"t\":\"gap\"}");
+      break;
+    }
+    budget -= n;
     /* The ring moved on while the last batch was going out, faster than this
        client takes it: say so, as for a reconnect that came too late. */
     if (skipped)
@@ -1457,6 +1504,12 @@ esp_err_t replay_since(httpd_req_t *req, const char *msg) {
     for (size_t i = 0; i < n && err == ESP_OK; i++)
       err = ws_send_text(req, items[i].text);
     after = items[n - 1].seq;
+  }
+  if (!released && g_ring_mux) {
+    xSemaphoreTake(g_ring_mux, portMAX_DELAY);
+    if (g_replaying_fd == fd)
+      g_replaying_fd = -1;
+    xSemaphoreGive(g_ring_mux);
   }
   free(items);
   return err;
@@ -1523,8 +1576,23 @@ void broadcast(const char *text) {
   frame.payload = reinterpret_cast<uint8_t *>(const_cast<char *>(text));
   frame.len = std::strlen(text);
 
-  for (size_t i = 0; i < n; i++)
+  for (size_t i = 0; i < n; i++) {
+    /* Quick: the check, not the send, is under the ring's lock. A replay that
+       starts between the two only means this one message arrives ahead of
+       the history it belongs after; the replay's copy of it the monitor
+       drops as already seen. */
+    bool skip = false;
+    if (g_ring_mux) {
+      xSemaphoreTake(g_ring_mux, portMAX_DELAY);
+      skip = fds[i] == g_replaying_fd;
+      xSemaphoreGive(g_ring_mux);
+    }
+    if (skip)
+      continue;
+    xSemaphoreTake(g_ws_send_mux, portMAX_DELAY);
     httpd_ws_send_frame_async(g_server, fds[i], &frame);
+    xSemaphoreGive(g_ws_send_mux);
+  }
 }
 
 bool any_client() {
@@ -1604,6 +1672,11 @@ bool begin(StatusProvider provider, OtaHook ota_hook, ApplianceApi appliance,
   g_ring_mux = xSemaphoreCreateMutex();
   if (!g_ring_mux) {
     ESP_LOGE(TAG, "ring mutex alloc failed");
+    return false;
+  }
+  g_ws_send_mux = xSemaphoreCreateMutex();
+  if (!g_ws_send_mux) {
+    ESP_LOGE(TAG, "send mutex alloc failed");
     return false;
   }
 
