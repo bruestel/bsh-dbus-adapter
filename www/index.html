@@ -2243,6 +2243,12 @@ function decodeFrame(dest, cmd, pay){
 function summaryOf(dest, cmd, pay){
   const known = entitiesFor(dest, cmd).filter(e => e.kind !== 'hidden' && payloadMatches(e.payload, pay));
   if(!known.length) return cmd === null ? '' : 'not in this profile';
+  /* Read, but by a total over a run only (see decodeFrame): said, so the
+     empty column does not look like a value that went missing. */
+  const totals = new Set(((decodeByFrame[`${hx(dest)}.${hx(cmd >> 8)}${hx(cmd & 0xff)}`] || []))
+    .filter(e => (e.behavior || {}).accumulate).map(e => e.id));
+  if(known.every(e => totals.has(e.id)))
+    return known.map(e => `${e.name}: totalled over a run, not per frame`).join(' · ');
   const vals = decodeFrame(dest, cmd, pay);
   return known.filter(e => vals.has(e.id)).map(e => `${e.name} = ${vals.get(e.id)}`).join(' · ');
 }
@@ -5114,17 +5120,32 @@ async function saveDraft(activate){
     e.match.min_len = (e.extract.at | 0) + opWidth(e.extract.op);
     /* Caught here rather than left to the device, which refuses the whole
        profile for it -- and says so about a rule the reader may not remember
-       switching on. */
+       switching on. By the same rules the device parses with: a gate is an
+       entity and a text, nothing a truthy number or a boolean could pass for. */
+    const gateOk = g => !!g && typeof g.entity === 'string' && g.entity !== ''
+                         && typeof g.is === 'string' && g.is !== '';
     const cd = (e.behavior || {}).countdown;
-    if(cd && !((cd.while || {}).entity && (cd.while || {}).is)){
+    if(cd && typeof cd === 'object' && !gateOk(cd.while)){
       say('ed-msg', `"${e.name || e.id}" counts down but has no gate — pick the entity `
                   + 'and the value that say when it may run.', 'err');
       return;
     }
     const acc = (e.behavior || {}).accumulate;
-    if(acc && !((acc.while || {}).entity && (acc.while || {}).is && Number(acc.modulo) > 0)){
+    if(acc && typeof acc === 'object'
+       && !(gateOk(acc.while) && typeof acc.modulo === 'number' && acc.modulo > 0)){
       say('ed-msg', `"${e.name || e.id}" totals a counter but lacks its gate or modulo — `
                   + 'the device refuses the profile without both.', 'err');
+      return;
+    }
+  }
+  /* A payload of half a byte the device refuses too, rather than guess. Hidden
+     markers included: they are the ones the editor lets the payload be typed
+     for. */
+  for(const e of draft.entities){
+    const ph = String((e.match || {}).payload || '').replace(/[^0-9a-f]/gi, '');
+    if(ph.length % 2){
+      say('ed-msg', `"${e.name || e.id || e.kind}" has a payload of ${ph.length} hex digits — `
+                  + 'it must be whole bytes, such as "0A07".', 'err');
       return;
     }
   }
