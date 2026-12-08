@@ -1213,6 +1213,46 @@ code{font:12px/1.4 ui-monospace,Menlo,monospace;background:var(--surface2);
 </dialog>
 
 <script>
+/* The device serves seven sockets in all, and a monitor's WebSocket keeps one
+   for as long as the page is open. A browser opens a connection for every
+   request in flight, up to six to one host, and this page polls several
+   endpoints on the same ticks -- so one tab could take all seven, and whatever
+   connected next made the server close the least recently used, which is a
+   WebSocket that only ever listens. A second tab or a script reading
+   /api/v1/frames was enough to keep knocking the monitor off.
+
+   So every request queues here, at most two in flight, and holds its place
+   until its body has been read: two keep-alive connections, reused, beside the
+   WebSocket. A request that hangs gives its place up after a while rather than
+   stalling everything behind it. (The firmware upload is an XMLHttpRequest, for
+   its progress, and does not queue.) */
+{
+  const send = globalThis.fetch.bind(globalThis);
+  const MAX_IN_FLIGHT = 2, TIMEOUT_MS = 15000;
+  const waiting = [];
+  let busy = 0;
+  const next = () => {
+    while(busy < MAX_IN_FLIGHT && waiting.length){ busy++; waiting.shift()(); }
+  };
+  globalThis.fetch = (resource, init = {}) => new Promise((resolve, reject) => {
+    waiting.push(async () => {
+      try{
+        const opts = (!init.signal && typeof AbortSignal !== 'undefined' && AbortSignal.timeout)
+          ? {...init, signal: AbortSignal.timeout(TIMEOUT_MS)} : init;
+        const r = await send(resource, opts);
+        /* Read whole before the place is given up, or the connection would
+           still be busy with the body while the next request opened another. */
+        const body = await r.arrayBuffer();
+        const empty = r.status === 204 || r.status === 304;
+        resolve(new Response(empty ? null : body,
+                             {status: r.status, statusText: r.statusText, headers: r.headers}));
+      }catch(e){ reject(e); }
+      finally{ busy--; next(); }
+    });
+    next();
+  });
+}
+
 const $ = id => document.getElementById(id);
 let dropped = 0, info = null;
 /* Highest message sequence the monitor has shown, kept across reconnects so the
