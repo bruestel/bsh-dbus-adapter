@@ -174,14 +174,18 @@ bool ring_bounds(long long since, uint32_t &oldest, uint32_t &newest, bool &gap)
 }
 
 /* Copy up to `max` of the messages after `after` and up to `upto`, oldest
-   first, and return how many. Readers go through the ring a few at a time
+   first, and return how many. `skipped` says whether the first of them is
+   not after+1: the ring moved on past messages not yet copied while the
+   reader was away sending the last batch. Sequence numbers in the ring are
+   consecutive, so after+1 is exactly what should come next. Readers go through the ring a few at a time
    with this, holding the lock only for the copy and never across the network,
    so the bus task appending a frame does not wait on a slow client, and
    nothing the size of the whole ring is ever allocated: that was up to 75 KiB
    on a heap that also holds the 74 KiB ring, and with exceptions off an
    allocation that did not fit was an abort() and a restart. */
-size_t ring_copy(long long after, uint32_t upto, RingItem *out, size_t max) {
+size_t ring_copy(long long after, uint32_t upto, RingItem *out, size_t max, bool &skipped) {
   size_t n = 0;
+  skipped = false;
   if (!g_ring_mux)
     return 0;
   xSemaphoreTake(g_ring_mux, portMAX_DELAY);
@@ -195,7 +199,18 @@ size_t ring_copy(long long after, uint32_t upto, RingItem *out, size_t max) {
     }
   }
   xSemaphoreGive(g_ring_mux);
+  skipped = n > 0 && static_cast<long long>(out[0].seq) != after + 1;
   return n;
+}
+
+/* A client's "since": -1 for everything, otherwise a sequence number. Held to
+   the range a sequence number can have, so since+1 cannot overflow whatever
+   number a caller sends. */
+long long parse_since(const char *p) {
+  const long long v = std::strtoll(p, nullptr, 10);
+  if (v < 0)
+    return -1;
+  return v > static_cast<long long>(UINT32_MAX) ? static_cast<long long>(UINT32_MAX) : v;
 }
 
 /* How many messages a reader takes from the ring at a time. */
@@ -1036,7 +1051,7 @@ esp_err_t get_frames(httpd_req_t *req) {
   ring_reserve();
 
   const std::string s = query_param(req, "since");
-  const long long since = s.empty() ? -1 : std::strtoll(s.c_str(), nullptr, 10);
+  const long long since = s.empty() ? -1 : parse_since(s.c_str());
 
   bool gap = false;
   uint32_t oldest = 0, newest = 0;
@@ -1062,12 +1077,22 @@ esp_err_t get_frames(httpd_req_t *req) {
                 gap ? "true" : "false");
   esp_err_t err = httpd_resp_send_chunk(req, head, HTTPD_RESP_USE_STRLEN);
 
-  long long after = since;  // the last sequence number already sent
+  /* The last sequence number already sent, or as good as: from oldest on is
+     what the head promised, so a later message is all ring_copy may find. */
+  long long after = have ? std::max(since, static_cast<long long>(oldest) - 1) : since;
   bool first = true;
   while (err == ESP_OK && have) {
-    const size_t n = ring_copy(after, newest, items, kRingBatch);
+    bool skipped = false;
+    const size_t n = ring_copy(after, newest, items, kRingBatch, skipped);
     if (n == 0)
       break;
+    if (skipped) {
+      /* The head already said there was no gap, so the reply cannot be
+         finished truthfully: cut it off, and the caller asks again. */
+      ESP_LOGW(TAG, "Ring overtook a /frames reply; aborting it");
+      err = ESP_FAIL;
+      break;
+    }
     size_t len = 0;
     for (size_t i = 0; i < n; i++) {
       if (!first)
@@ -1394,39 +1419,47 @@ esp_err_t ws_send_text(httpd_req_t *req, const char *text) {
    left off before the live stream carries on. If the gap reaches further back
    than the ring keeps, a {"t":"gap"} marker says so rather than letting the
    history look complete when it is not. */
-void replay_since(httpd_req_t *req, const char *msg) {
+esp_err_t replay_since(httpd_req_t *req, const char *msg) {
   const char *p = std::strstr(msg, "\"since\"");
   if (!p)
-    return;
+    return ESP_OK;
   ring_reserve();
   p += 7;
   while (*p == ':' || *p == ' ')
     p++;
-  const long long since = std::strtoll(p, nullptr, 10);
+  const long long since = parse_since(p);
 
   bool gap = false;
   uint32_t oldest = 0, newest = 0;
   if (!ring_bounds(since, oldest, newest, gap))
-    return;
+    return ESP_OK;
 
   /* A few at a time, like get_frames (see ring_copy). This is what opening
      the monitor asks for, with -1: the whole ring. */
   RingItem *items = static_cast<RingItem *>(malloc(kRingBatch * sizeof(RingItem)));
   if (!items) {
     ESP_LOGW(TAG, "No room to replay the ring");
-    return;
+    return ESP_OK;
   }
   esp_err_t err = gap ? ws_send_text(req, "{\"t\":\"gap\"}") : ESP_OK;
-  long long after = since;
+  /* As if everything before oldest had been sent: a gap before it has just
+     been reported, so only one that opens up while replaying is news. */
+  long long after = std::max(since, static_cast<long long>(oldest) - 1);
   while (err == ESP_OK) {
-    const size_t n = ring_copy(after, newest, items, kRingBatch);
+    bool skipped = false;
+    const size_t n = ring_copy(after, newest, items, kRingBatch, skipped);
     if (n == 0)
       break;
+    /* The ring moved on while the last batch was going out, faster than this
+       client takes it: say so, as for a reconnect that came too late. */
+    if (skipped)
+      err = ws_send_text(req, "{\"t\":\"gap\"}");
     for (size_t i = 0; i < n && err == ESP_OK; i++)
       err = ws_send_text(req, items[i].text);
     after = items[n - 1].seq;
   }
   free(items);
+  return err;
 }
 
 esp_err_t ws_handler(httpd_req_t *req) {
@@ -1465,8 +1498,12 @@ esp_err_t ws_handler(httpd_req_t *req) {
     if (err != ESP_OK)
       return err;
     buf[frame.len] = 0;
-    if (frame.len < kWsMessageMax)
-      replay_since(req, reinterpret_cast<const char *>(buf.data()));
+    /* A replay that could not be sent has left the client with a history
+       cut short, maybe a frame half written: failing closes the socket, and
+       the monitor reconnects and asks again. */
+    if (frame.len < kWsMessageMax &&
+        replay_since(req, reinterpret_cast<const char *>(buf.data())) != ESP_OK)
+      return ESP_FAIL;
   }
 
   /* A CLOSE needs no bookkeeping: the server drops the socket, and the next
