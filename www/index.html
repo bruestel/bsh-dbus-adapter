@@ -1910,6 +1910,19 @@ function entitiesFor(dest, cmd){
   return layout[`${hx(dest)}.${hx(cmd >> 8)}${hx(cmd & 0xff)}`] || [];
 }
 
+/* Whether a frame's data bytes start with an entity's payload matcher, as the
+   engine checks before it decodes anything: a command that carries several
+   records feeds each entity only its own. No matcher matches every frame.
+   `hex` is read the way the device reads it, hex digits only, spaced or not;
+   `pay` is the data bytes as numbers. */
+function payloadMatches(hex, pay){
+  const h = String(hex || '').replace(/[^0-9a-f]/gi, '');
+  if(h.length % 2) return false;  // the device refuses the profile for it
+  for(let i = 0; i < h.length; i += 2)
+    if(pay[i / 2] !== parseInt(h.slice(i, i + 2), 16)) return false;
+  return true;
+}
+
 /* The profile's "hidden" marker for this frame, if one matches. A marker with a
    payload only matches when the frame's data bytes start with it, so the same
    command can be hidden for one payload and shown for another. `payHex` is the
@@ -1941,8 +1954,9 @@ const covers = (e, i) => i >= e.byte && i < e.byte + Math.max(e.width, 1);
    They mirror the firmware's Extract, Transform and Value code
    (components/dbus2_decoder) step for step, including its parsing defaults,
    because a value here that the device would not produce is worse than none.
-   What they leave out on purpose is time: throttle, debounce, expiry and the
-   countdown decide when a reading is published, not what a frame says. Hold has
+   What they leave out on purpose is time: throttle, debounce, expiry, the
+   countdown and a total over a run decide when a reading is published, or
+   what many frames add up to, not what one frame says. Hold has
    no previous frame to fall back on here, so a lookup that would hold reports
    nothing -- the frame itself said nothing new. */
 
@@ -2209,6 +2223,11 @@ function decodeFrame(dest, cmd, pay){
   const out = new Map();
   if(cmd === null) return out;
   for(const e of decodeByFrame[`${hx(dest)}.${hx(cmd >> 8)}${hx(cmd & 0xff)}`] || []){
+    if(!payloadMatches((e.match || {}).payload, pay)) continue;
+    /* A total over a run is made of many frames, so no single one says it:
+       left out like the countdown, rather than shown as the raw counter
+       pushed through scaling meant for the total. */
+    if((e.behavior || {}).accumulate) continue;
     const v = decodeEntity(e, pay);
     const text = v === null ? '' : valueText(v, intOr(e.ha, 'accuracy_decimals', -1));
     if(text === '') continue;
@@ -2222,7 +2241,7 @@ function decodeFrame(dest, cmd, pay){
    there is nothing. Worked out whenever a row or an export is rendered, not
    stored, so a profile edited later re-reads the whole recording. */
 function summaryOf(dest, cmd, pay){
-  const known = entitiesFor(dest, cmd).filter(e => e.kind !== 'hidden');
+  const known = entitiesFor(dest, cmd).filter(e => e.kind !== 'hidden' && payloadMatches(e.payload, pay));
   if(!known.length) return cmd === null ? '' : 'not in this profile';
   const vals = decodeFrame(dest, cmd, pay);
   return known.filter(e => vals.has(e.id)).map(e => `${e.name} = ${vals.get(e.id)}`).join(' · ');
@@ -2696,7 +2715,7 @@ function rowFor(r){
   const crc   = whole ? crc16([r.l, dest, ...bytes]) : null;
   const when  = new Date(r.at);
 
-  const known = entitiesFor(dest, cmd).filter(e => e.kind !== 'hidden');
+  const known = entitiesFor(dest, cmd).filter(e => e.kind !== 'hidden' && payloadMatches(e.payload, pay));
   const marker = hiddenMarkerFor(dest, cmd, pay.map(hx).join(' '));
   const hidden = !!marker;
   const vals = decodeFrame(dest, cmd, pay);
@@ -4203,16 +4222,17 @@ function idField(e){
     const was = e.id;
     e.id = want;
     inp.value = want;
-    /* A countdown names its gate by id, so a rename has to follow -- otherwise
-       the rule keeps pointing at something that no longer exists and the device
-       quietly stops counting. */
+    /* A countdown or a total names its gate by id, so a rename has to follow
+       -- otherwise the rule keeps pointing at something that no longer exists
+       and the device quietly stops counting. */
     let followed = 0;
-    for(const x of draft.entities){
-      const g = ((x.behavior || {}).countdown || {}).while;
-      if(g && g.entity === was){ g.entity = want; followed++; }
-    }
+    for(const x of draft.entities)
+      for(const rule of ['countdown', 'accumulate']){
+        const g = ((x.behavior || {})[rule] || {}).while;
+        if(g && g.entity === was){ g.entity = want; followed++; }
+      }
     say('ed-msg', `Renamed to "${want}".`
-      + (followed ? ` ${followed} countdown gate${followed > 1 ? 's' : ''} followed it.` : '')
+      + (followed ? ` ${followed} gate${followed > 1 ? 's' : ''} followed it.` : '')
       + ' Its MQTT topic changes with it.', 'ok');
     markDirty();
     renderEditor();
@@ -4895,8 +4915,11 @@ function entryLines(e, all){
   /* The order the engine works in: drop the other records, total the counter,
      scale, and only then limit how often the result goes out. */
   const f = [...dropFilter(e), ...accumulateFilter(e, all, warn), ...filtersFor(e, warn)];
+  /* Only a numeric sensor has a throttle filter in ESPHome. */
   const throttle = (e.behavior || {}).throttle_ms;
-  if(throttle) f.push(`          - throttle: ${throttle}ms`);
+  if(throttle && (e.kind || 'sensor') === 'sensor') f.push(`          - throttle: ${throttle}ms`);
+  else if(throttle) warn.push(`this reading goes out at most every ${throttle} ms, which `
+                            + `a ${e.kind} has no filter for`);
   L.push(`      - id: bsh_${e.id}`);
   L.push(`        name: ${e.name || e.id}`);
   if(e.ha && e.ha.icon) L.push(`        icon: ${e.ha.icon}`);
@@ -5096,6 +5119,12 @@ async function saveDraft(activate){
     if(cd && !((cd.while || {}).entity && (cd.while || {}).is)){
       say('ed-msg', `"${e.name || e.id}" counts down but has no gate — pick the entity `
                   + 'and the value that say when it may run.', 'err');
+      return;
+    }
+    const acc = (e.behavior || {}).accumulate;
+    if(acc && !((acc.while || {}).entity && (acc.while || {}).is && Number(acc.modulo) > 0)){
+      say('ed-msg', `"${e.name || e.id}" totals a counter but lacks its gate or modulo — `
+                  + 'the device refuses the profile without both.', 'err');
       return;
     }
   }
