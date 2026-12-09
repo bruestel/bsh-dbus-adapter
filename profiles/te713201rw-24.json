@@ -274,6 +274,11 @@
         {
           "op": "map",
           "values": {
+            "32": "1 bean",
+            "33": "2 beans",
+            "34": "3 beans",
+            "35": "4 beans",
+            "36": "5 beans",
             "56": "1 bean",
             "57": "2 beans",
             "58": "3 beans",
